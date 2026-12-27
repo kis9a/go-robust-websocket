@@ -14,6 +14,9 @@ import (
 // maxControlPayload is the limit RFC 6455 sets for control frames.
 const maxControlPayload = 125
 
+// maxPingWriteWait limits how long a ping may wait to be written.
+const maxPingWriteWait = 10 * time.Second
+
 type MessageHandler func(messageType int, data []byte)
 
 type Router struct {
@@ -29,8 +32,15 @@ type Router struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 	conn          *websocket.Conn
-	connMu        sync.RWMutex
-	writeMu       sync.Mutex
+	session       *session
+	connMu        sync.RWMutex // guards conn and session
+	startMu       sync.Mutex   // serializes Start
+	writeMu       sync.Mutex   // serializes data writes
+	// unsent is a message taken from the queue but not yet written. Only the
+	// write loop uses it, and there is one write loop at a time.
+	unsent *sendMessage
+	// onConnectionLost is called once when a connection fails on its own.
+	onConnectionLost func(*websocket.Conn)
 }
 
 type sendMessage struct {
@@ -176,121 +186,6 @@ func (r *Router) SetConnection(conn *websocket.Conn) {
 	r.conn = conn
 }
 
-func (r *Router) Start() {
-	r.wg.Add(1)
-	go r.writeLoop()
-
-	r.wg.Add(1)
-	go r.readLoop()
-
-	if r.pingInterval > 0 {
-		r.wg.Add(1)
-		go r.pingLoop()
-	}
-}
-
-func (r *Router) readLoop() {
-	defer r.wg.Done()
-
-	for {
-		select {
-		case <-r.ctx.Done():
-			return
-		default:
-			r.connMu.RLock()
-			conn := r.conn
-			r.connMu.RUnlock()
-
-			if conn == nil {
-				return
-			}
-
-			if r.pongWait > 0 {
-				// 初期デッドライン
-				_ = conn.SetReadDeadline(time.Now().Add(r.pongWait))
-				// Pong 受信ごとにデッドライン延長
-				conn.SetPongHandler(func(string) error {
-					return conn.SetReadDeadline(time.Now().Add(r.pongWait))
-				})
-			}
-
-			messageType, data, err := conn.ReadMessage()
-			if err != nil {
-				return
-			}
-
-			if messageType == websocket.PongMessage {
-				continue
-			}
-
-			r.dispatch(messageType, data)
-		}
-	}
-}
-
-func (r *Router) writeLoop() {
-	defer r.wg.Done()
-
-	for {
-		select {
-		case <-r.ctx.Done():
-			return
-		case msg, ok := <-r.sendQueue:
-			if !ok {
-				// チャネルクローズ時は終了
-				return
-			}
-			r.connMu.RLock()
-			conn := r.conn
-			r.connMu.RUnlock()
-
-			if conn == nil {
-				return
-			}
-
-			r.writeMu.Lock()
-			err := conn.WriteMessage(msg.messageType, msg.data)
-			r.writeMu.Unlock()
-
-			if err != nil {
-				return
-			}
-		}
-	}
-}
-
-func (r *Router) pingLoop() {
-	defer r.wg.Done()
-
-	ticker := time.NewTicker(r.pingInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-r.ctx.Done():
-			return
-		case <-ticker.C:
-			r.connMu.RLock()
-			conn := r.conn
-			r.connMu.RUnlock()
-
-			if conn == nil {
-				return
-			}
-
-			r.writeMu.Lock()
-			// Control フレームは WriteControl を推奨。締切も必ず設定。
-			deadline := time.Now().Add(10 * time.Second)
-			err := conn.WriteControl(websocket.PingMessage, nil, deadline)
-			r.writeMu.Unlock()
-
-			if err != nil {
-				return
-			}
-		}
-	}
-}
-
 func (r *Router) WriteMessage(messageType int, data []byte) error {
 	r.connMu.RLock()
 	conn := r.conn
@@ -300,9 +195,7 @@ func (r *Router) WriteMessage(messageType int, data []byte) error {
 		return fmt.Errorf("connection is nil")
 	}
 
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
-	return conn.WriteMessage(messageType, data)
+	return r.write(conn, sendMessage{messageType: messageType, data: data})
 }
 
 func (r *Router) Shutdown() {
@@ -316,14 +209,13 @@ func (r *Router) Shutdown() {
 	}
 }
 
+// Wait closes the connection and waits for the loops and running handlers.
 func (r *Router) Wait() {
-	// Set deadlines to unblock any pending read/write operations
-	// This must happen BEFORE waiting on the WaitGroup to prevent deadlock
+	// Closing the connection unblocks pending reads and writes. This must
+	// happen before waiting, or the loops would never return.
 	r.connMu.Lock()
-	if r.conn != nil {
-		deadline := time.Now()
-		_ = r.conn.SetReadDeadline(deadline)
-		_ = r.conn.SetWriteDeadline(deadline)
+	if r.session != nil {
+		r.session.stop()
 	}
 	r.connMu.Unlock()
 

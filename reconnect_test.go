@@ -205,9 +205,6 @@ func TestAutoReconnectOnConnectionLoss(t *testing.T) {
 		conn.(*websocket.Conn).Close()
 	}
 
-	// Trigger disconnect handling
-	client.HandleDisconnect()
-
 	// Wait for reconnection
 	time.Sleep(500 * time.Millisecond)
 

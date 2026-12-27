@@ -1,7 +1,6 @@
 package websocket
 
 import (
-	"context"
 	"math"
 	"math/rand"
 	"time"
@@ -60,18 +59,11 @@ func (rc *ReconnectConfig) shouldRetry(attempt int) bool {
 	return attempt < rc.MaxRetries
 }
 
-func (c *Client) reconnect(ctx context.Context) error {
-	if c.reconnectConfig == nil {
-		return nil
-	}
-
-	attempt := 0
-	for {
-		c.mu.RLock()
-		shouldStop := c.stopReconnect
-		c.mu.RUnlock()
-
-		if shouldStop {
+// reconnect retries until there is a connection, the retries are used up or the
+// client is closed.
+func (c *Client) reconnect() error {
+	for attempt := 0; !c.IsConnected(); attempt++ {
+		if c.ctx.Err() != nil {
 			return ErrReconnectStopped
 		}
 
@@ -90,74 +82,62 @@ func (c *Client) reconnect(ctx context.Context) error {
 		}
 
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-c.ctx.Done():
+			return ErrReconnectStopped
 		case <-time.After(delay):
 		}
 
-		c.mu.RLock()
-		shouldStop = c.stopReconnect
-		c.mu.RUnlock()
-
-		if shouldStop {
-			return ErrReconnectStopped
+		opened, err := c.openIfDisconnected()
+		if err != nil {
+			continue
 		}
-
-		connCtx, cancel := context.WithTimeout(ctx, c.config.HandshakeTimeout)
-		err := c.connectInternal(connCtx)
-		cancel()
-
-		if err == nil {
-			c.mu.RLock()
-			conn := c.conn
-			c.mu.RUnlock()
-
-			if conn != nil {
-				c.router.SetConnection(conn)
-				c.router.Start()
-			}
-
-			if c.reconnectConfig.OnReconnected != nil {
-				c.reconnectConfig.OnReconnected(attempt + 1)
-			}
-			return nil
+		if opened && c.reconnectConfig.OnReconnected != nil {
+			c.reconnectConfig.OnReconnected(attempt + 1)
 		}
-
-		attempt++
+		return nil
 	}
+	return nil
+}
+
+// openIfDisconnected leaves a connection alone that Connect made in the
+// meantime. It reports whether it opened a new one.
+func (c *Client) openIfDisconnected() (bool, error) {
+	select {
+	case c.connecting <- struct{}{}:
+		defer func() { <-c.connecting }()
+	case <-c.ctx.Done():
+		return false, ErrReconnectStopped
+	}
+	if c.IsConnected() {
+		return false, nil
+	}
+	if err := c.open(c.ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (c *Client) startReconnectionLoop() {
-	if c.reconnectConfig == nil {
-		return
-	}
+	c.triggerReconnect()
 
 	c.reconnectWg.Add(1)
 	go func() {
 		defer c.reconnectWg.Done()
-
-		c.triggerReconnect()
-
 		for {
 			select {
 			case <-c.ctx.Done():
 				return
 			case <-c.reconnectTrigger:
-				c.mu.RLock()
-				shouldStop := c.stopReconnect
-				c.mu.RUnlock()
-
-				if shouldStop {
-					return
-				}
-
-				_ = c.reconnect(c.ctx)
+				_ = c.reconnect()
 			}
 		}
 	}()
 }
 
 func (c *Client) triggerReconnect() {
+	if c.reconnectConfig == nil {
+		return
+	}
 	select {
 	case c.reconnectTrigger <- struct{}{}:
 	default:
