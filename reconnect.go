@@ -25,6 +25,21 @@ func DefaultReconnectConfig() ReconnectConfig {
 	}
 }
 
+// setDefaults fills in what would otherwise make the client retry without any
+// pause.
+func (rc *ReconnectConfig) setDefaults() {
+	def := DefaultReconnectConfig()
+	if rc.InitialDelay <= 0 {
+		rc.InitialDelay = def.InitialDelay
+	}
+	if rc.MaxDelay <= 0 {
+		rc.MaxDelay = def.MaxDelay
+	}
+	if rc.Multiplier < 1 {
+		rc.Multiplier = def.Multiplier
+	}
+}
+
 func (rc *ReconnectConfig) calculateBackoff(attempt int) time.Duration {
 	if attempt < 0 {
 		attempt = 0
@@ -59,11 +74,31 @@ func (rc *ReconnectConfig) shouldRetry(attempt int) bool {
 	return attempt < rc.MaxRetries
 }
 
+// retryState carries the count of failed attempts over to the next loss. A server
+// that accepts connections and closes them at once must not be retried without
+// a growing delay.
+type retryState struct {
+	attempt     int
+	connections int           // connectionCount when attempt was last valid
+	waited      time.Duration // the delay before the last connection
+}
+
 // reconnect retries until there is a connection, the retries are used up or the
 // client is closed.
 func (c *Client) reconnect() error {
-	seen := c.connectionCount()
-	for attempt := 0; !c.IsConnected(); attempt++ {
+	if c.IsConnected() {
+		return nil
+	}
+	c.mu.RLock()
+	seen, uptime := c.connections, c.lastUptime
+	c.mu.RUnlock()
+	attempt := c.retry.attempt
+	if seen != c.retry.connections || uptime > c.retry.waited {
+		attempt = 0
+	}
+	c.retry = retryState{connections: seen}
+
+	for ; !c.IsConnected(); attempt++ {
 		if c.ctx.Err() != nil {
 			return ErrReconnectStopped
 		}
@@ -106,8 +141,11 @@ func (c *Client) reconnect() error {
 		if err != nil {
 			continue
 		}
-		if opened && c.reconnectConfig.OnReconnected != nil {
-			c.reconnectConfig.OnReconnected(attempt + 1)
+		if opened {
+			c.retry = retryState{attempt: attempt + 1, connections: seen + 1, waited: delay}
+			if c.reconnectConfig.OnReconnected != nil {
+				c.reconnectConfig.OnReconnected(attempt + 1)
+			}
 		}
 		return nil
 	}

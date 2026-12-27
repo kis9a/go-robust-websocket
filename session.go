@@ -2,12 +2,18 @@ package websocket
 
 import (
 	"context"
+	"errors"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+// drainTimeout limits how long messages that had already arrived are still read
+// after writing to the connection failed.
+const drainTimeout = 5 * time.Second
 
 // session ties the read, write and ping loops to the one connection they serve.
 // When any loop fails the whole session stops, and it is reported once.
@@ -17,10 +23,33 @@ type session struct {
 	markOnce sync.Once
 	running  atomic.Int32
 	finished chan struct{} // closed when all loops have returned
+	opened   time.Time
+
+	deadlineMu sync.Mutex
+	draining   bool // the read deadline is final and must not be extended
 }
 
 func newSession(conn *websocket.Conn) *session {
-	return &session{conn: conn, done: make(chan struct{}), finished: make(chan struct{})}
+	return &session{conn: conn, done: make(chan struct{}), finished: make(chan struct{}), opened: time.Now()}
+}
+
+// extendRead moves the read deadline, unless the session is draining.
+func (s *session) extendRead(d time.Duration) {
+	s.deadlineMu.Lock()
+	defer s.deadlineMu.Unlock()
+	if !s.draining {
+		_ = s.conn.SetReadDeadline(time.Now().Add(d))
+	}
+}
+
+// drain lets the read loop finish what the peer sent before it closed.
+func (s *session) drain() {
+	s.deadlineMu.Lock()
+	defer s.deadlineMu.Unlock()
+	if !s.draining {
+		s.draining = true
+		_ = s.conn.SetReadDeadline(time.Now().Add(drainTimeout))
+	}
 }
 
 // markStopped makes the write loop take no more messages. It reports whether
@@ -164,20 +193,33 @@ func (r *Router) fail(s *session) {
 	}
 }
 
+// writeFailed ends the session after a write error. A peer that closed the
+// connection may have sent messages that are not read yet, so the read loop goes
+// on until it reaches the end and reports the loss. After a timeout the peer is
+// not responding, and there is nothing to wait for.
+func (r *Router) writeFailed(s *session, err error) {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		r.fail(s)
+		return
+	}
+	s.drain()
+}
+
 func (r *Router) readLoop(s *session) {
 	// Without pings there are no pongs to wait for, and a quiet connection
 	// must not be mistaken for a dead one.
 	watch := r.pingInterval > 0 && r.pongWait > 0
-	extend := func(string) error {
-		return s.conn.SetReadDeadline(time.Now().Add(r.pongWait))
-	}
 	if watch {
-		s.conn.SetPongHandler(extend)
+		s.conn.SetPongHandler(func(string) error {
+			s.extendRead(r.pongWait)
+			return nil
+		})
 	}
 
 	for r.ctx.Err() == nil {
 		if watch {
-			_ = extend("")
+			s.extendRead(r.pongWait)
 		}
 		messageType, data, err := s.conn.ReadMessage()
 		if err != nil {
@@ -195,7 +237,11 @@ func (r *Router) writeLoop(s *session) {
 			return
 		}
 		if err := r.write(s.conn, msg); err != nil {
-			r.fail(s)
+			if errors.Is(err, websocket.ErrCloseSent) {
+				// Nothing was written, so sending it again cannot duplicate it.
+				r.unsent = &msg
+			}
+			r.writeFailed(s, err)
 			return
 		}
 	}
@@ -254,7 +300,7 @@ func (r *Router) pingLoop(s *session) {
 			// and that is how a peer that stopped reading is noticed.
 			deadline := time.Now().Add(timeout)
 			if err := s.conn.WriteControl(websocket.PingMessage, nil, deadline); err != nil {
-				r.fail(s)
+				r.writeFailed(s, err)
 				return
 			}
 		}

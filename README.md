@@ -182,7 +182,11 @@ data := []byte{0x01, 0x02, 0x03}
 client.Send(websocket.BinaryMessage, data)
 ```
 
-Messages sent while disconnected stay in the queue and are sent, in order, after the next connection; a message being written when the connection drops can be lost, and `Close()` discards what is still queued.
+Messages sent while disconnected stay in the queue and are sent, in order, after the next connection; `Close()` discards what is still queued.
+
+Messages sent before a loss is noticed can be lost. When the server closes the connection that is at most a few. When it vanishes silently it is everything sent until `PongWait` runs out (60 seconds by default).
+
+The queue is sent before anything you send from `OnReconnected`. If your server wants a login or a subscription first, do not call `Send` for other messages until that is done.
 
 `true` means queued, not delivered. If you need to know that the server received a message, use an acknowledgement in your own protocol. If old messages must not be sent late, put a timestamp in them and check it on the server.
 
@@ -285,7 +289,7 @@ reconnectConfig := ws.ReconnectConfig{
 - Attempt 5: ~16s
 - Attempt 6+: 22.5s to 30s (capped at MaxDelay)
 
-The count starts again after each successful connection, so `MaxRetries` limits consecutive failures only. After `OnReconnectFailed`, the client stays disconnected until you call `Connect` or `HandleDisconnect`.
+The count starts again once a connection has lasted longer than the wait before it. A server that accepts connections and closes them at once therefore counts as failing: the delay grows, and `MaxRetries` applies. Delays that are 0 and a `Multiplier` below 1 are replaced by the defaults. After `OnReconnectFailed`, the client stays disconnected until you call `Connect` or `HandleDisconnect`.
 
 ## Testing
 

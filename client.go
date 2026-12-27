@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"sync"
 	"time"
@@ -20,7 +21,8 @@ type Client struct {
 	url              string
 	session          *session      // the current connection, nil when disconnected
 	connections      int           // how many connections were opened so far
-	mu               sync.RWMutex  // guards session, connections and closed
+	lastUptime       time.Duration // how long the last lost connection had lasted
+	mu               sync.RWMutex  // guards session, connections, lastUptime and closed
 	connecting       chan struct{} // holds one token while a connection is being opened
 	ctx              context.Context
 	cancel           context.CancelFunc
@@ -28,6 +30,7 @@ type Client struct {
 	reconnectConfig  *ReconnectConfig
 	reconnectTrigger chan struct{}
 	reconnectWg      sync.WaitGroup
+	retry            retryState // used by the reconnect goroutine only
 	closed           bool
 	closeOnce        sync.Once
 	closeErr         error
@@ -68,8 +71,11 @@ func NewClient(url string, config Config) *Client {
 // NewClientWithReconnect returns a client that connects in the background and
 // reconnects whenever the connection is lost, until Close is called. The first
 // attempt also waits for InitialDelay; call Connect to connect right away.
+// Delays and a Multiplier that are not set get the values of
+// DefaultReconnectConfig.
 func NewClientWithReconnect(url string, config Config, reconnectConfig ReconnectConfig) *Client {
 	client := NewClient(url, config)
+	reconnectConfig.setDefaults()
 	client.reconnectConfig = &reconnectConfig
 	client.startReconnectionLoop()
 	return client
@@ -221,6 +227,8 @@ func (c *Client) dropConnection() bool {
 	// take messages queued from now on and lose them on the closed connection.
 	first := s != nil && s.markStopped()
 	c.session = nil
+	// Dropped on purpose, which says nothing against the server.
+	c.lastUptime = math.MaxInt64
 	c.mu.Unlock()
 
 	if first {
@@ -236,6 +244,7 @@ func (c *Client) connectionLost(s *session) {
 	current := c.session == s
 	if current {
 		c.session = nil
+		c.lastUptime = time.Since(s.opened)
 	}
 	c.mu.Unlock()
 
