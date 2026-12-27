@@ -293,11 +293,9 @@ func TestRouter_IntegrationWithWebSocket(t *testing.T) {
 
 	router.Subscribe(websocket.TextMessage, handler)
 
-	// Start router
-	router.Start()
-
-	// Wait for initial message from server
+	// Start router. The server sends its first message right away.
 	wg.Add(1)
+	router.Start()
 	time.Sleep(100 * time.Millisecond)
 
 	// Send a message
