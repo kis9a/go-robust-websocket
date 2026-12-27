@@ -3,8 +3,10 @@ package websocket
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/gorilla/websocket"
 )
@@ -68,6 +70,9 @@ func (r *Router) Subscribe(messageType int, handler MessageHandler) {
 	r.handlers[messageType] = append(r.handlers[messageType], handler)
 }
 
+// Unsubscribe removes one registration of handler. It must be the same function
+// value that was passed to Subscribe: keep it in a variable, because writing a
+// method value such as obj.Method twice creates two different functions.
 func (r *Router) Unsubscribe(messageType int, handler MessageHandler) {
 	r.handlersMu.Lock()
 	defer r.handlersMu.Unlock()
@@ -78,8 +83,8 @@ func (r *Router) Unsubscribe(messageType int, handler MessageHandler) {
 	}
 
 	for i, h := range handlers {
-		if &h == &handler {
-			r.handlers[messageType] = append(handlers[:i], handlers[i+1:]...)
+		if sameFunc(h, handler) {
+			r.handlers[messageType] = slices.Delete(handlers, i, i+1)
 			break
 		}
 	}
@@ -87,6 +92,14 @@ func (r *Router) Unsubscribe(messageType int, handler MessageHandler) {
 	if len(r.handlers[messageType]) == 0 {
 		delete(r.handlers, messageType)
 	}
+}
+
+// sameFunc reports whether a and b are the same function value. Go cannot
+// compare functions with ==, and reflect only exposes the code pointer, which
+// all closures made from one function literal share. A func variable is a
+// pointer to its closure, so comparing that pointer tells closures apart.
+func sameFunc(a, b MessageHandler) bool {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&a)) == *(*unsafe.Pointer)(unsafe.Pointer(&b))
 }
 
 func (r *Router) UnsubscribeAll(messageType int) {

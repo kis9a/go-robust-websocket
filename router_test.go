@@ -402,3 +402,32 @@ func TestRouter_MultipleMessageTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestRouterUnsubscribe(t *testing.T) {
+	router := NewRouter(DefaultRouterConfig())
+	defer router.Close()
+
+	// Both handlers come from the same function literal, so they share code
+	// and differ only in what they captured.
+	var mu sync.Mutex
+	calls := map[string]int{}
+	newHandler := func(name string) MessageHandler {
+		return func(int, []byte) {
+			mu.Lock()
+			defer mu.Unlock()
+			calls[name]++
+		}
+	}
+	a, b := newHandler("a"), newHandler("b")
+	router.Subscribe(websocket.TextMessage, a)
+	router.Subscribe(websocket.TextMessage, b)
+	router.Unsubscribe(websocket.TextMessage, b)
+
+	router.dispatch(websocket.TextMessage, []byte("x"))
+	router.wg.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if calls["a"] != 1 || calls["b"] != 0 {
+		t.Errorf("calls = %v, want only a", calls)
+	}
+}
