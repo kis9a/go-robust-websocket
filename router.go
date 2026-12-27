@@ -11,12 +11,17 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// maxControlPayload is the limit RFC 6455 sets for control frames.
+const maxControlPayload = 125
+
 type MessageHandler func(messageType int, data []byte)
 
 type Router struct {
 	handlers      map[int][]MessageHandler
 	handlersMu    sync.RWMutex
 	sendQueue     chan sendMessage
+	sendMu        sync.RWMutex
+	sendClosed    bool
 	sendQueueSize int
 	pingInterval  time.Duration
 	pongWait      time.Duration
@@ -130,11 +135,36 @@ func (r *Router) dispatch(messageType int, data []byte) {
 	}
 }
 
+// Send queues a message without blocking. It returns false if the queue is
+// full, if the router is shut down, or if the message can never be sent
+// (unknown type, or a control frame over 125 bytes).
 func (r *Router) Send(messageType int, data []byte) bool {
+	if !sendable(messageType, data) {
+		return false
+	}
+
+	// The read lock keeps Shutdown from closing the queue during the send.
+	r.sendMu.RLock()
+	defer r.sendMu.RUnlock()
+	if r.sendClosed {
+		return false
+	}
+
 	select {
 	// 呼び出し元が data を再利用しても安全なようにコピー
 	case r.sendQueue <- sendMessage{messageType: messageType, data: append([]byte(nil), data...)}:
 		return true
+	default:
+		return false
+	}
+}
+
+func sendable(messageType int, data []byte) bool {
+	switch messageType {
+	case websocket.TextMessage, websocket.BinaryMessage:
+		return true
+	case websocket.CloseMessage, websocket.PingMessage, websocket.PongMessage:
+		return len(data) <= maxControlPayload
 	default:
 		return false
 	}
@@ -278,11 +308,12 @@ func (r *Router) WriteMessage(messageType int, data []byte) error {
 func (r *Router) Shutdown() {
 	r.cancel()
 
-	// Use defer + recover to handle the case where it's already closed
-	defer func() {
-		_ = recover()
-	}()
-	close(r.sendQueue)
+	r.sendMu.Lock()
+	defer r.sendMu.Unlock()
+	if !r.sendClosed {
+		r.sendClosed = true
+		close(r.sendQueue)
+	}
 }
 
 func (r *Router) Wait() {
