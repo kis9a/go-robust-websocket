@@ -28,6 +28,7 @@ type Router struct {
 	sendQueueSize int
 	pingInterval  time.Duration
 	pongWait      time.Duration
+	ordered       bool
 	wg            sync.WaitGroup
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -52,6 +53,12 @@ type RouterConfig struct {
 	SendQueueSize int
 	PingInterval  time.Duration
 	PongWait      time.Duration
+	// OrderedDispatch runs handlers one at a time, in the order the messages
+	// arrived. The next message is not read until they return, so a slow
+	// handler delays everything on the connection, including noticing that it
+	// was lost. Handlers must not call Connect or Close. By default every call
+	// runs in its own goroutine, and no order is guaranteed.
+	OrderedDispatch bool
 }
 
 func DefaultRouterConfig() RouterConfig {
@@ -70,6 +77,7 @@ func NewRouter(config RouterConfig) *Router {
 		sendQueueSize: config.SendQueueSize,
 		pingInterval:  config.PingInterval,
 		pongWait:      config.PongWait,
+		ordered:       config.OrderedDispatch,
 		ctx:           ctx,
 		cancel:        cancel,
 	}
@@ -135,6 +143,10 @@ func (r *Router) dispatch(messageType int, data []byte) {
 	}
 
 	for _, handler := range handlers {
+		if r.ordered {
+			handler(messageType, append([]byte(nil), data...))
+			continue
+		}
 		r.wg.Add(1)
 		go func(h MessageHandler) {
 			defer r.wg.Done()
