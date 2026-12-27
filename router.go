@@ -35,13 +35,14 @@ type Router struct {
 	conn          *websocket.Conn
 	session       *session
 	connMu        sync.RWMutex // guards conn and session
-	startMu       sync.Mutex   // serializes Start
-	writeMu       sync.Mutex   // serializes data writes
+	startMu       sync.Mutex   // guards started, serializes session changes
+	started       bool
+	writeMu       sync.Mutex // serializes data writes
 	// unsent is a message taken from the queue but not yet written. Only the
 	// write loop uses it, and there is one write loop at a time.
 	unsent *sendMessage
 	// onConnectionLost is called once when a connection fails on its own.
-	onConnectionLost func(*websocket.Conn)
+	onConnectionLost func(*session)
 }
 
 type sendMessage struct {
@@ -192,12 +193,6 @@ func sendable(messageType int, data []byte) bool {
 	}
 }
 
-func (r *Router) SetConnection(conn *websocket.Conn) {
-	r.connMu.Lock()
-	defer r.connMu.Unlock()
-	r.conn = conn
-}
-
 func (r *Router) WriteMessage(messageType int, data []byte) error {
 	r.connMu.RLock()
 	conn := r.conn
@@ -221,7 +216,8 @@ func (r *Router) Shutdown() {
 	}
 }
 
-// Wait closes the connection and waits for the loops and running handlers.
+// Wait closes the connection that Start is using and waits for the loops and
+// running handlers. Send a close frame before calling it, not after.
 func (r *Router) Wait() {
 	// Closing the connection unblocks pending reads and writes. This must
 	// happen before waiting, or the loops would never return.

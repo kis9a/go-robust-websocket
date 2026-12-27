@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -359,5 +360,174 @@ func TestConcurrentUse(t *testing.T) {
 	wg.Wait()
 	if client.IsConnected() {
 		t.Error("connected after Close")
+	}
+}
+
+// Once a connection is dropped on purpose, queued messages belong to the next
+// one, even while a handler still holds up the old loops.
+func TestSendAfterHandleDisconnectIsKept(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		server := newConnServer(t)
+		config := DefaultConfig()
+		config.RouterConfig.OrderedDispatch = true
+		client := NewClientWithReconnect(server.url, config, fastReconnect())
+		var once sync.Once
+		client.Subscribe(websocket.TextMessage, func(int, []byte) {
+			once.Do(func() {
+				client.HandleDisconnect()
+				client.Send(websocket.TextMessage, []byte("0"))
+				client.Send(websocket.TextMessage, []byte("1"))
+				time.Sleep(5 * time.Millisecond) // let the old write loop run
+			})
+		})
+		if err := server.accept(t).WriteMessage(websocket.TextMessage, []byte("go")); err != nil {
+			t.Fatal(err)
+		}
+		conn := server.accept(t)
+		_ = conn.SetReadDeadline(time.Now().Add(testTimeout))
+		for _, want := range []string{"0", "1"} {
+			if _, data, err := conn.ReadMessage(); err != nil || string(data) != want {
+				t.Fatalf("got %q, %v, want %q", data, err, want)
+			}
+		}
+		client.Close()
+	}
+}
+
+func TestConnectHonorsContextWhileHandlerRuns(t *testing.T) {
+	server := newConnServer(t)
+	config := DefaultConfig()
+	config.RouterConfig.OrderedDispatch = true
+	client := NewClient(server.url, config)
+	defer client.Close()
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	client.Subscribe(websocket.TextMessage, func(int, []byte) {
+		close(entered)
+		<-release
+	})
+	if err := client.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.accept(t).WriteMessage(websocket.TextMessage, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, entered, "the handler to start")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- client.Connect(ctx) }()
+	if err := receive(t, result, "Connect to give up"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Connect returned %v", err)
+	}
+	if client.IsConnected() {
+		t.Error("connected after a failed Connect")
+	}
+}
+
+func TestConnectDeadlineError(t *testing.T) {
+	url, _ := silentListener(t)
+	var wg sync.WaitGroup
+	for g := 0; g < 50; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := NewClient(url, DefaultConfig())
+			defer client.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			if err := client.Connect(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("Connect returned %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// Calling HandleDisconnect during a round of retries must not add a round.
+func TestHandleDisconnectDuringRetriesFailsOnce(t *testing.T) {
+	var attempts, failures atomic.Int32
+	failed := make(chan struct{}, 4)
+	var client *Client
+	ready := make(chan struct{})
+	rc := fastReconnect()
+	rc.MaxRetries = 2
+	rc.OnReconnecting = func(int, time.Duration) {
+		<-ready
+		attempts.Add(1)
+		client.HandleDisconnect()
+	}
+	rc.OnReconnectFailed = func(error) {
+		failures.Add(1)
+		failed <- struct{}{}
+	}
+	client = NewClientWithReconnect("ws://127.0.0.1:1", DefaultConfig(), rc)
+	defer client.Close()
+	close(ready)
+	receive(t, failed, "the retries to run out")
+	select {
+	case <-failed:
+	case <-time.After(200 * time.Millisecond):
+	}
+	if attempts.Load() != 2 || failures.Load() != 1 {
+		t.Errorf("%d attempts and %d failures, want 2 and 1", attempts.Load(), failures.Load())
+	}
+}
+
+// A loss of a connection made by Connect gets its own retries, even if an
+// older round is still waiting.
+func TestRetriesStartAgainAfterManualConnect(t *testing.T) {
+	server := newConnServer(t)
+	var client *Client
+	var once sync.Once
+	ready := make(chan struct{})
+	var attempts []int
+	failed := make(chan struct{}, 4)
+	rc := fastReconnect()
+	rc.MaxRetries = 1
+	rc.OnReconnecting = func(attempt int, _ time.Duration) {
+		<-ready
+		attempts = append(attempts, attempt)
+		once.Do(func() {
+			if err := client.Connect(context.Background()); err != nil {
+				t.Error(err)
+			}
+			client.url = "ws://127.0.0.1:1" // everything after this fails
+			client.HandleDisconnect()
+		})
+	}
+	rc.OnReconnectFailed = func(error) { failed <- struct{}{} }
+	client = NewClientWithReconnect(server.url, DefaultConfig(), rc)
+	close(ready)
+	receive(t, failed, "the retries to run out")
+	select {
+	case <-failed:
+		t.Error("OnReconnectFailed ran twice")
+	case <-time.After(200 * time.Millisecond):
+	}
+	client.Close()
+	if fmt.Sprint(attempts) != "[1 1]" {
+		t.Errorf("attempts = %v, want [1 1]", attempts)
+	}
+}
+
+func TestRouterSetConnectionAfterStart(t *testing.T) {
+	server := newConnServer(t)
+	router := NewRouter(DefaultRouterConfig())
+	defer router.Close()
+	router.Start()
+	for _, want := range []string{"first", "second"} {
+		conn, _, err := websocket.DefaultDialer.Dial(server.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		router.SetConnection(conn)
+		router.Send(websocket.TextMessage, []byte(want))
+		peer := server.accept(t)
+		_ = peer.SetReadDeadline(time.Now().Add(testTimeout))
+		if _, data, err := peer.ReadMessage(); err != nil || string(data) != want {
+			t.Fatalf("got %q, %v, want %q", data, err, want)
+		}
 	}
 }

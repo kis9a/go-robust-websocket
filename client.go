@@ -18,8 +18,9 @@ var (
 
 type Client struct {
 	url              string
-	conn             *websocket.Conn
-	mu               sync.RWMutex  // guards conn and closed
+	session          *session      // the current connection, nil when disconnected
+	connections      int           // how many connections were opened so far
+	mu               sync.RWMutex  // guards session, connections and closed
 	connecting       chan struct{} // holds one token while a connection is being opened
 	ctx              context.Context
 	cancel           context.CancelFunc
@@ -95,34 +96,55 @@ func (c *Client) Connect(ctx context.Context) error {
 	return err
 }
 
-// open dials and starts the loops. The caller must hold c.connecting.
+// open dials and starts the loops. The caller must hold c.connecting and must
+// have dropped the previous connection.
 func (c *Client) open(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(c.ctx, cancel)()
+
+	if err := c.router.awaitStopped(ctx); err != nil {
+		return c.connectError(ctx, err)
+	}
 	conn, err := c.dial(ctx)
 	if err != nil {
-		return err
+		return c.connectError(ctx, err)
 	}
 
+	s := newSession(conn)
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		conn.Close()
 		return errClosed()
 	}
-	c.conn = conn
+	c.session = s
+	c.connections++
 	c.mu.Unlock()
 
-	c.router.SetConnection(conn)
-	c.router.Start()
+	c.router.serve(s)
 	return nil
 }
 
-// dial gives up as soon as ctx is done or the client is closed, and leaves no
-// connection behind when it does.
-func (c *Client) dial(ctx context.Context) (*websocket.Conn, error) {
-	dialCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer context.AfterFunc(c.ctx, cancel)()
+func (c *Client) connectError(ctx context.Context, err error) error {
+	if c.ctx.Err() != nil {
+		return errClosed()
+	}
+	ctxErr := ctx.Err()
+	// The deadline is also set on the socket, which can time out a moment
+	// before the context does.
+	if deadline, ok := ctx.Deadline(); ok && ctxErr == nil && !time.Now().Before(deadline) {
+		ctxErr = context.DeadlineExceeded
+	}
+	if ctxErr != nil {
+		return fmt.Errorf("connection cancelled: %w", ctxErr)
+	}
+	return fmt.Errorf("failed to connect: %w", err)
+}
 
+// dial gives up as soon as ctx is done, and leaves no connection behind when it
+// does.
+func (c *Client) dial(ctx context.Context) (*websocket.Conn, error) {
 	// gorilla/websocket does not watch for cancellation while it waits for the
 	// handshake response. Closing the network connection interrupts it.
 	release := func() bool { return true }
@@ -130,31 +152,25 @@ func (c *Client) dial(ctx context.Context) (*websocket.Conn, error) {
 		HandshakeTimeout: c.config.HandshakeTimeout,
 		ReadBufferSize:   c.config.ReadBufferSize,
 		WriteBufferSize:  c.config.WriteBufferSize,
-		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		NetDialContext: func(netCtx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(netCtx, network, addr)
 			if err == nil {
-				release = context.AfterFunc(dialCtx, func() { conn.Close() })
+				release = context.AfterFunc(ctx, func() { conn.Close() })
 			}
 			return conn, err
 		},
 	}
 
-	conn, _, err := dialer.DialContext(dialCtx, c.url, nil)
+	conn, _, err := dialer.DialContext(ctx, c.url, nil)
 	if !release() && err == nil {
 		// Cancelled just as the handshake finished.
 		conn.Close()
-		err = dialCtx.Err()
+		err = ctx.Err()
 	}
-	switch {
-	case err == nil:
-		return conn, nil
-	case c.ctx.Err() != nil:
-		return nil, errClosed()
-	case ctx.Err() != nil:
-		return nil, fmt.Errorf("connection cancelled: %w", ctx.Err())
-	default:
-		return nil, fmt.Errorf("failed to connect: %w", err)
+	if err != nil {
+		return nil, err
 	}
+	return conn, nil
 }
 
 func errClosed() error {
@@ -173,19 +189,19 @@ func (c *Client) Close() error {
 func (c *Client) shutdown() error {
 	c.mu.Lock()
 	c.closed = true
-	conn := c.conn
-	c.conn = nil
+	s := c.session
+	c.session = nil
 	c.mu.Unlock()
 
 	c.cancel()
 	c.router.Shutdown()
 
 	var err error
-	if conn != nil {
+	if s != nil {
 		// sendQueue 停止後にコントロールフレームを直接送る
 		closePayload := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
-		err = conn.WriteControl(websocket.CloseMessage, closePayload, time.Now().Add(2*time.Second))
-		conn.Close()
+		err = s.conn.WriteControl(websocket.CloseMessage, closePayload, time.Now().Add(2*time.Second))
+		s.stop()
 	}
 
 	c.router.Wait()
@@ -200,24 +216,26 @@ func (c *Client) shutdown() error {
 // dropConnection closes the current connection and reports whether there was one.
 func (c *Client) dropConnection() bool {
 	c.mu.Lock()
-	conn := c.conn
-	c.conn = nil
+	s := c.session
+	// Stop the write loop before IsConnected turns false. It would otherwise
+	// take messages queued from now on and lose them on the closed connection.
+	first := s != nil && s.markStopped()
+	c.session = nil
 	c.mu.Unlock()
 
-	if conn == nil {
-		return false
+	if first {
+		s.conn.Close()
 	}
-	conn.Close()
-	return true
+	return s != nil
 }
 
 // connectionLost runs when a connection failed on its own. A connection that
 // was already dropped or replaced is ignored, so one loss starts one reconnect.
-func (c *Client) connectionLost(conn *websocket.Conn) {
+func (c *Client) connectionLost(s *session) {
 	c.mu.Lock()
-	current := c.conn == conn
+	current := c.session == s
 	if current {
-		c.conn = nil
+		c.session = nil
 	}
 	c.mu.Unlock()
 
@@ -238,7 +256,7 @@ func (c *Client) HandleDisconnect() {
 func (c *Client) IsConnected() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.conn != nil
+	return c.session != nil
 }
 
 func (c *Client) URL() string {

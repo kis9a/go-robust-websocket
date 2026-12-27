@@ -1,7 +1,9 @@
 package websocket
 
 import (
+	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -11,20 +13,34 @@ import (
 // When any loop fails the whole session stops, and it is reported once.
 type session struct {
 	conn     *websocket.Conn
-	done     chan struct{}
-	stopOnce sync.Once
-	loops    sync.WaitGroup
+	done     chan struct{} // closed when the session must stop
+	markOnce sync.Once
+	running  atomic.Int32
+	finished chan struct{} // closed when all loops have returned
+}
+
+func newSession(conn *websocket.Conn) *session {
+	return &session{conn: conn, done: make(chan struct{}), finished: make(chan struct{})}
+}
+
+// markStopped makes the write loop take no more messages. It reports whether
+// this call was the first; that caller must close the connection.
+func (s *session) markStopped() bool {
+	first := false
+	s.markOnce.Do(func() {
+		first = true
+		close(s.done)
+	})
+	return first
 }
 
 // stop closes the connection, which makes all loops return. It reports whether
 // this call was the one that stopped the session.
 func (s *session) stop() bool {
-	first := false
-	s.stopOnce.Do(func() {
-		first = true
-		close(s.done)
+	first := s.markStopped()
+	if first {
 		s.conn.Close()
-	})
+	}
 	return first
 }
 
@@ -37,59 +53,114 @@ func (s *session) stopped() bool {
 	}
 }
 
+// SetConnection sets the connection to use. If the router was already started,
+// it switches to conn at once and closes the previous connection.
+func (r *Router) SetConnection(conn *websocket.Conn) {
+	r.startMu.Lock()
+	defer r.startMu.Unlock()
+	r.connMu.Lock()
+	r.conn = conn
+	r.connMu.Unlock()
+	if r.started {
+		r.startCurrent()
+	}
+}
+
 // Start runs the read, write and ping loops on the connection given to
-// SetConnection. Loops of an earlier connection are stopped first, so there is
-// never more than one set. Calling it again for a running connection does
-// nothing.
+// SetConnection, or on the next one if there is none yet. Loops of an earlier
+// connection are stopped first, so there is never more than one set. Calling it
+// again for a running connection does nothing.
 func (r *Router) Start() {
 	r.startMu.Lock()
 	defer r.startMu.Unlock()
+	r.started = true
+	r.startCurrent()
+}
 
+func (r *Router) startCurrent() {
 	r.connMu.RLock()
 	conn, prev := r.conn, r.session
 	r.connMu.RUnlock()
 
-	if conn == nil {
-		return
-	}
-	if prev != nil {
-		if prev.conn == conn && !prev.stopped() {
-			return
+	switch {
+	case conn == nil:
+		if prev != nil {
+			prev.stop()
 		}
+	case prev != nil && prev.conn == conn && !prev.stopped():
+		// Already running.
+	default:
+		r.startSession(newSession(conn))
+	}
+}
+
+// serve switches the router to s. If s was stopped before, nothing is started.
+func (r *Router) serve(s *session) {
+	r.startMu.Lock()
+	defer r.startMu.Unlock()
+	r.started = true
+	r.startSession(s)
+}
+
+func (r *Router) startSession(s *session) {
+	r.connMu.RLock()
+	prev := r.session
+	r.connMu.RUnlock()
+	if prev != nil {
 		prev.stop()
-		prev.loops.Wait()
+		<-prev.finished
 	}
 
 	r.connMu.Lock()
 	defer r.connMu.Unlock()
+	r.conn = s.conn
 	// Wait takes connMu after the context is cancelled, so either it sees this
 	// session or no session is started.
-	if r.ctx.Err() != nil {
+	if r.ctx.Err() != nil || s.stopped() {
 		return
 	}
-	s := &session{conn: conn, done: make(chan struct{})}
 	r.session = s
-	r.run(s, r.readLoop)
-	r.run(s, r.writeLoop)
+
+	loops := []func(*session){r.readLoop, r.writeLoop}
 	if r.pingInterval > 0 {
-		r.run(s, r.pingLoop)
+		loops = append(loops, r.pingLoop)
+	}
+	s.running.Store(int32(len(loops)))
+	r.wg.Add(len(loops))
+	for _, loop := range loops {
+		go func() {
+			defer r.wg.Done()
+			defer func() {
+				if s.running.Add(-1) == 0 {
+					close(s.finished)
+				}
+			}()
+			loop(s)
+		}()
 	}
 }
 
-func (r *Router) run(s *session, loop func(*session)) {
-	r.wg.Add(1)
-	s.loops.Add(1)
-	go func() {
-		defer r.wg.Done()
-		defer s.loops.Done()
-		loop(s)
-	}()
+// awaitStopped waits until the loops of a stopped session have returned. An
+// ordered handler that is still running can hold them up.
+func (r *Router) awaitStopped(ctx context.Context) error {
+	r.connMu.RLock()
+	s := r.session
+	r.connMu.RUnlock()
+	if s == nil {
+		return nil
+	}
+	select {
+	case <-s.finished:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // fail stops the session after a loop saw an error, and reports the loss once.
 func (r *Router) fail(s *session) {
 	if s.stop() && r.onConnectionLost != nil {
-		r.onConnectionLost(s.conn)
+		r.onConnectionLost(s)
 	}
 }
 

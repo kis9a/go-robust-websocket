@@ -62,12 +62,27 @@ func (rc *ReconnectConfig) shouldRetry(attempt int) bool {
 // reconnect retries until there is a connection, the retries are used up or the
 // client is closed.
 func (c *Client) reconnect() error {
+	seen := c.connectionCount()
 	for attempt := 0; !c.IsConnected(); attempt++ {
 		if c.ctx.Err() != nil {
 			return ErrReconnectStopped
 		}
 
+		// Connect made a connection in the meantime and it was lost again:
+		// that is a new loss with its own retries.
+		if n := c.connectionCount(); n != seen {
+			seen, attempt = n, 0
+		}
+
 		if !c.reconnectConfig.shouldRetry(attempt) {
+			// Requests that came in during this round are answered by it.
+			select {
+			case <-c.reconnectTrigger:
+			default:
+			}
+			if c.connectionCount() != seen {
+				continue
+			}
 			err := ErrMaxRetriesExceeded
 			if c.reconnectConfig.OnReconnectFailed != nil {
 				c.reconnectConfig.OnReconnectFailed(err)
@@ -97,6 +112,12 @@ func (c *Client) reconnect() error {
 		return nil
 	}
 	return nil
+}
+
+func (c *Client) connectionCount() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.connections
 }
 
 // openIfDisconnected leaves a connection alone that Connect made in the

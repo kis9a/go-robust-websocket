@@ -194,7 +194,7 @@ if client.IsConnected() {
     fmt.Println("Connected to:", client.URL())
 }
 
-// Drop the connection and reconnect now (if auto-reconnect is enabled).
+// Drop the connection and start reconnecting (if auto-reconnect is enabled).
 // Lost connections are detected without calling this.
 client.HandleDisconnect()
 ```
