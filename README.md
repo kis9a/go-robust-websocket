@@ -3,18 +3,19 @@
 [![Go Version](https://img.shields.io/badge/go-1.24.2-blue.svg)](https://golang.org/dl/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-A production-ready WebSocket client library for Go with automatic reconnection, message routing, and graceful error handling. Built on top of [gorilla/websocket](https://github.com/gorilla/websocket), this library provides a robust foundation for real-time applications that require reliable WebSocket connections.
+A WebSocket client library for Go that reconnects when the connection is lost, routes messages to handlers, and queues outgoing messages. Built on top of [gorilla/websocket](https://github.com/gorilla/websocket).
 
 ## Features
 
-- **Automatic Reconnection**: Exponential backoff with jitter for resilient connection recovery
-- **Message Routing**: Subscribe multiple handlers to different message types with concurrent dispatch
-- **Graceful Error Handling**: Context-based cancellation and proper resource cleanup
-- **Send Queue Management**: Non-blocking send operations with configurable queue size
-- **Connection Health Monitoring**: Built-in ping/pong mechanism to detect stale connections
-- **Thread-Safe Operations**: All operations are safe for concurrent use
-- **Zero Configuration**: Sensible defaults with full customization support
-- **Production-Ready**: Tested and designed for high-reliability applications
+- **Automatic Reconnection**: A dropped or unresponsive connection is detected and replaced, with exponential backoff and jitter
+- **Message Routing**: Multiple handlers for text and binary messages, run concurrently or in order
+- **Send Queue**: `Send()` never blocks; the queue size is configurable
+- **Connection Health Monitoring**: Ping/pong detects peers that stopped answering
+- **Safe for Concurrent Use**: Client methods can be called from multiple goroutines
+- **Cleanup**: `Close()` stops all goroutines the client started
+- **Defaults**: `DefaultConfig()` and `DefaultReconnectConfig()` work without further settings
+
+[What is tested](#what-is-tested) lists the test behind each of these, and what is not covered.
 
 ## Installation
 
@@ -103,6 +104,8 @@ reconnectConfig.OnReconnected = func(attempt int) {
 client := ws.NewClientWithReconnect(url, config, reconnectConfig)
 ```
 
+The client connects in the background. The first attempt also waits for `InitialDelay`; call `Connect(ctx)` to connect right away.
+
 **Option 2: Manual Connection Management**
 
 ```go
@@ -117,9 +120,11 @@ if err := client.Connect(ctx); err != nil {
 defer client.Close()
 ```
 
+This client does not reconnect by itself. When the connection is lost, `IsConnected()` becomes `false` and you can call `Connect` again.
+
 ### Message Routing
 
-The library provides a powerful message routing system that allows multiple handlers per message type:
+Each message type can have multiple handlers. Only text and binary messages reach handlers; control frames are handled internally:
 
 ```go
 // Subscribe to text messages
@@ -129,8 +134,7 @@ client.Subscribe(websocket.TextMessage, func(messageType int, data []byte) {
 
 // Add another handler for the same message type
 client.Subscribe(websocket.TextMessage, func(messageType int, data []byte) {
-    // Log to monitoring system
-    metrics.RecordMessage(string(data))
+    log.Printf("Handler 2: %d bytes", len(data))
 })
 
 // Subscribe to binary messages
@@ -139,13 +143,23 @@ client.Subscribe(websocket.BinaryMessage, func(messageType int, data []byte) {
 })
 ```
 
+**Order of messages:** By default every handler call runs in its own goroutine, so handlers can see messages **out of order**. If order matters, for example when applying order book updates, turn on `OrderedDispatch`:
+
+```go
+config := ws.DefaultConfig()
+config.RouterConfig.OrderedDispatch = true
+```
+
+Handlers then run one at a time, in the order the messages arrived. The next message is not read until they return, so keep them short, and do not call `Connect` or `Close` inside them.
+
 **Unsubscribing:**
 
 ```go
 // Unsubscribe all handlers for a message type
 client.UnsubscribeAll(websocket.TextMessage)
 
-// Unsubscribe specific handler (requires handler reference)
+// Unsubscribe specific handler (pass the same variable; writing a method value
+// such as obj.Handle twice creates two different functions)
 handler := func(messageType int, data []byte) { /* ... */ }
 client.Subscribe(websocket.TextMessage, handler)
 client.Unsubscribe(websocket.TextMessage, handler)
@@ -156,16 +170,21 @@ client.Unsubscribe(websocket.TextMessage, handler)
 Messages are queued and sent asynchronously:
 
 ```go
-// Send returns false if the queue is full (non-blocking)
+// Send returns false if the queue is full, the client is closed,
+// or the message is invalid (non-blocking)
 success := client.Send(websocket.TextMessage, []byte("Hello!"))
 if !success {
-    log.Println("Send queue is full")
+    log.Println("Message was not queued")
 }
 
 // Send binary data
 data := []byte{0x01, 0x02, 0x03}
 client.Send(websocket.BinaryMessage, data)
 ```
+
+Messages sent while disconnected stay in the queue and are sent, in order, after the next connection; a message being written when the connection drops can be lost, and `Close()` discards what is still queued.
+
+`true` means queued, not delivered. If you need to know that the server received a message, use an acknowledgement in your own protocol. If old messages must not be sent late, put a timestamp in them and check it on the server.
 
 ### Connection State Management
 
@@ -175,9 +194,12 @@ if client.IsConnected() {
     fmt.Println("Connected to:", client.URL())
 }
 
-// Manually trigger reconnection (if auto-reconnect is enabled)
+// Drop the connection and reconnect now (if auto-reconnect is enabled).
+// Lost connections are detected without calling this.
 client.HandleDisconnect()
 ```
+
+`Close()` waits for running handlers and callbacks. Calling it directly inside one of them deadlocks; use `go client.Close()` there. A closed client cannot be used again.
 
 ## Examples
 
@@ -202,7 +224,7 @@ make run
 
 ```go
 config := ws.Config{
-    HandshakeTimeout: 10 * time.Second,  // WebSocket handshake timeout
+    HandshakeTimeout: 10 * time.Second,  // WebSocket handshake timeout (0 = no limit)
     ReadBufferSize:   4096,               // Read buffer size in bytes
     WriteBufferSize:  4096,               // Write buffer size in bytes
     RouterConfig:     routerConfig,       // Router configuration (see below)
@@ -220,14 +242,18 @@ config := ws.Config{
 routerConfig := ws.RouterConfig{
     SendQueueSize: 256,                   // Send queue buffer size
     PingInterval:  54 * time.Second,      // Interval between ping messages
-    PongWait:      60 * time.Second,      // Time to wait for pong response
+    PongWait:      60 * time.Second,      // Longest silence before reconnecting
+    // OrderedDispatch: true,             // Run handlers in message order
 }
 ```
+
+`PongWait` must be longer than `PingInterval`, or quiet connections are dropped. With `PingInterval: 0` there are no pings, and a peer that vanishes silently is not detected.
 
 **Defaults** (via `DefaultRouterConfig()`):
 - SendQueueSize: 256 messages
 - PingInterval: 54 seconds
 - PongWait: 60 seconds
+- OrderedDispatch: false
 
 ### Reconnection Configuration
 
@@ -256,7 +282,10 @@ reconnectConfig := ws.ReconnectConfig{
 - Attempt 2: ~2s
 - Attempt 3: ~4s
 - Attempt 4: ~8s
-- Attempt 5+: ~30s (capped at MaxDelay)
+- Attempt 5: ~16s
+- Attempt 6+: 22.5s to 30s (capped at MaxDelay)
+
+The count starts again after each successful connection, so `MaxRetries` limits consecutive failures only. After `OnReconnectFailed`, the client stays disconnected until you call `Connect` or `HandleDisconnect`.
 
 ## Testing
 
@@ -281,12 +310,20 @@ go test -v -run TestClient_Connect
 
 See `make help` for all available commands.
 
-The library includes comprehensive tests for:
-- Client connection and disconnection
-- Automatic reconnection with exponential backoff
-- Message routing and handler management
-- Concurrent operations
-- Error handling
+### What is tested
+
+| Behavior | Test |
+|----------|------|
+| Reconnects when the server drops the connection | `TestServerDropStartsReconnect` |
+| Reconnects when the server stops answering or reading | `TestStalledServerStartsReconnect`, `TestBlockedWriteStartsReconnect` |
+| Backoff, jitter and retry limit | `TestReconnectConfig_CalculateBackoff`, `TestReconnectWithJitter`, `TestMaxRetriesEnforcement` |
+| 300 reconnects against a server that refuses, delays, stalls and drops at random leave no goroutines behind | `TestStressReconnect` |
+| Messages queued while disconnected are sent in order | `TestMessagesQueuedWhileDisconnectedAreSentAfterReconnect` |
+| `OrderedDispatch` keeps the order, also across a reconnect | `TestOrderedDispatch` |
+| Concurrent use of the client methods (with `-race`) | `TestConcurrentUse`, `TestSendDuringClose` |
+| Cancelling `Connect` leaves no connection; `Close` interrupts a handshake | `TestCancelledConnectLeavesNoConnection`, `TestCloseDoesNotWaitForPendingHandshake` |
+
+Not covered: all tests run against local servers over plain `ws://`. There are no tests for TLS, for real network failures, or for running over days, and there are no benchmarks.
 
 ## API Reference
 
@@ -296,39 +333,39 @@ The library includes comprehensive tests for:
 |--------|-------------|
 | `NewClient(url, config)` | Create a new client without auto-reconnect |
 | `NewClientWithReconnect(url, config, reconnectConfig)` | Create a client with auto-reconnect |
-| `Connect(ctx)` | Manually establish connection |
-| `Close()` | Gracefully close connection and cleanup |
+| `Connect(ctx)` | Connect now, replacing the current connection |
+| `Close()` | Send a close frame, disconnect and stop all goroutines |
 | `Subscribe(messageType, handler)` | Register a message handler |
 | `Unsubscribe(messageType, handler)` | Remove a specific handler |
 | `UnsubscribeAll(messageType)` | Remove all handlers for a message type |
 | `Send(messageType, data)` | Queue a message for sending |
 | `IsConnected()` | Check if currently connected |
 | `URL()` | Get the WebSocket URL |
-| `HandleDisconnect()` | Manually trigger reconnection |
+| `HandleDisconnect()` | Drop the connection and reconnect if auto-reconnect is enabled |
 
 ### Error Types
 
-- `ErrMaxRetriesExceeded`: Returned when maximum reconnection attempts reached
-- `ErrReconnectStopped`: Returned when reconnection is stopped by `Close()`
+- `ErrMaxRetriesExceeded`: Passed to `OnReconnectFailed` when `MaxRetries` is reached
+- `ErrReconnectStopped`: Wrapped in the error that `Connect` returns after `Close()`; check with `errors.Is`
 
 ## Architecture
 
-The library follows a clean architecture with three main components:
+The library has three main components:
 
 1. **Client**: Manages the WebSocket connection lifecycle, reconnection logic, and coordinates the router
-2. **Router**: Handles message dispatching to subscribers and manages the send queue
-3. **ReconnectConfig**: Implements exponential backoff strategy with jitter for resilient reconnection
+2. **Router**: Handles message dispatching to subscribers and manages the send queue. Each connection gets its own read, write and ping loop; when one fails, all three stop and one reconnect starts
+3. **ReconnectConfig**: Implements exponential backoff strategy with jitter
 
 ### Key Design Decisions
 
 - **Non-blocking Sends**: The `Send()` method never blocks. If the queue is full, it returns `false` immediately
-- **Concurrent Handler Execution**: All message handlers are invoked in separate goroutines for maximum throughput
-- **Context-Based Cancellation**: All long-running operations respect context cancellation for graceful shutdown
-- **Thread Safety**: All public methods are safe for concurrent use from multiple goroutines
+- **Concurrent Handler Execution**: Each handler call runs in its own goroutine unless `OrderedDispatch` is set. The number of goroutines is not limited, so slow handlers can pile up
+- **Cancellation**: `Connect` stops when its context is done, and `Close` interrupts dialing and backoff
+- **Thread Safety**: All `Client` methods are safe for concurrent use from multiple goroutines
 
 ## License
 
-MIT License
+[MIT License](LICENSE)
 
 ## Contributing
 
