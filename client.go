@@ -92,6 +92,11 @@ func (c *Client) Connect(ctx context.Context) error {
 	case <-c.ctx.Done():
 		return errClosed()
 	}
+	// select picks at random when several cases are ready. A call that was
+	// already cancelled must not cost a working connection.
+	if ctx.Err() != nil {
+		return c.connectError(ctx, ctx.Err())
+	}
 
 	dropped := c.dropConnection()
 	err := c.open(ctx)

@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"context"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -57,5 +58,48 @@ func TestInvalidMessageIsRefusedAndSendingContinues(t *testing.T) {
 	_ = conn.SetReadDeadline(time.Now().Add(testTimeout))
 	if _, data, err := conn.ReadMessage(); err != nil || string(data) != "ok" {
 		t.Fatalf("got %q, %v", data, err)
+	}
+}
+
+// A server closes the connection when a message is over its limit. That message
+// must not be sent again and again while the ones behind it wait.
+func TestRefusedMessageDoesNotBlockTheQueue(t *testing.T) {
+	cs := newConnServer(t)
+	got := make(chan string, 100)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case conn := <-cs.conns:
+				go func() {
+					defer conn.Close()
+					conn.SetReadLimit(1 << 16)
+					for {
+						_, data, err := conn.ReadMessage()
+						if err != nil {
+							break
+						}
+						got <- string(data)
+					}
+					// Keep reading, so that the client sees the close frame.
+					_ = conn.UnderlyingConn().SetReadDeadline(time.Now().Add(testTimeout))
+					_, _ = io.Copy(io.Discard, conn.UnderlyingConn())
+				}()
+			}
+		}
+	}()
+
+	client := NewClientWithReconnect(cs.url, DefaultConfig(), fastReconnect())
+	defer client.Close()
+	client.Send(websocket.BinaryMessage, make([]byte, 8<<20))
+	want := []string{"1", "2", "3", "4", "5"}
+	for _, m := range want {
+		client.Send(websocket.TextMessage, []byte(m))
+	}
+	// The first small messages may be lost with the connection, the last may not.
+	for receive(t, got, "the messages behind the refused one") != "5" {
 	}
 }

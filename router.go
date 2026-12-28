@@ -48,6 +48,7 @@ type Router struct {
 type sendMessage struct {
 	messageType int
 	data        []byte
+	retried     bool // it was already kept once for the next connection
 }
 
 type RouterConfig struct {

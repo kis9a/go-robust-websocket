@@ -237,8 +237,14 @@ func (r *Router) writeLoop(s *session) {
 			return
 		}
 		if err := r.write(s.conn, msg); err != nil {
-			if errors.Is(err, websocket.ErrCloseSent) {
-				// Nothing was written, so sending it again cannot duplicate it.
+			data := msg.messageType == websocket.TextMessage || msg.messageType == websocket.BinaryMessage
+			if errors.Is(err, websocket.ErrCloseSent) && data && !msg.retried {
+				// The peer cannot have the whole message, so sending it again
+				// does not duplicate it. Only once: the message itself may be
+				// why the peer closed, for example because it is too big, and
+				// it must not hold up the ones behind it for ever. Control
+				// frames were meant for this connection only.
+				msg.retried = true
 				r.unsent = &msg
 			}
 			r.writeFailed(s, err)

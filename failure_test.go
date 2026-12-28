@@ -2,6 +2,10 @@ package websocket
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -150,17 +154,51 @@ func TestReconnectConfigDefaults(t *testing.T) {
 }
 
 func TestFailedConnectHandsOverToReconnect(t *testing.T) {
-	cs := newConnServer(t)
-	client := NewClientWithReconnect(cs.url, DefaultConfig(), fastReconnect())
+	var requests atomic.Int32
+	var upgrader websocket.Upgrader
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 2 {
+			http.Error(w, "not now", http.StatusServiceUnavailable)
+			return
+		}
+		if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+			defer conn.Close()
+			_, _, _ = conn.ReadMessage()
+		}
+	}))
+	defer server.Close()
+	client := NewClientWithReconnect("ws"+strings.TrimPrefix(server.URL, "http"), DefaultConfig(), fastReconnect())
 	defer client.Close()
-	cs.accept(t)
 	waitFor(t, "the connection", client.IsConnected)
+
+	if err := client.Connect(context.Background()); err == nil {
+		t.Fatal("Connect succeeded, want an error")
+	}
+	waitFor(t, "the reconnect", client.IsConnected)
+	if n := requests.Load(); n != 3 {
+		t.Errorf("%d requests, want 3", n)
+	}
+}
+
+func TestCancelledConnectKeepsTheConnection(t *testing.T) {
+	cs := newConnServer(t)
+	client := NewClient(cs.url, DefaultConfig())
+	defer client.Close()
+	if err := client.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	peer := cs.accept(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	for client.Connect(ctx) != nil && client.IsConnected() {
-		// Connect may return before it drops the connection; try again.
+	for range 50 { // the outcome used to depend on chance
+		if err := client.Connect(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Connect returned %v", err)
+		}
 	}
-	cs.accept(t)
-	waitFor(t, "the reconnect", client.IsConnected)
+	client.Send(websocket.TextMessage, []byte("still here"))
+	_ = peer.SetReadDeadline(time.Now().Add(testTimeout))
+	if _, data, err := peer.ReadMessage(); err != nil || string(data) != "still here" {
+		t.Fatalf("got %q, %v", data, err)
+	}
 }
