@@ -24,6 +24,7 @@ type session struct {
 	running  atomic.Int32
 	finished chan struct{} // closed when all loops have returned
 	opened   time.Time
+	leaving  atomic.Bool // the peer closed for reasons of its own
 
 	deadlineMu sync.Mutex
 	draining   bool // the read deadline is final and must not be extended
@@ -217,6 +218,16 @@ func (r *Router) readLoop(s *session) {
 		})
 	}
 
+	reply := s.conn.CloseHandler()
+	s.conn.SetCloseHandler(func(code int, text string) error {
+		switch code {
+		case websocket.CloseNormalClosure, websocket.CloseGoingAway,
+			websocket.CloseServiceRestart, websocket.CloseTryAgainLater:
+			s.leaving.Store(true) // before the reply, which makes writes fail
+		}
+		return reply(code, text)
+	})
+
 	for r.ctx.Err() == nil {
 		if watch {
 			s.extendRead(r.pongWait)
@@ -240,11 +251,12 @@ func (r *Router) writeLoop(s *session) {
 			data := msg.messageType == websocket.TextMessage || msg.messageType == websocket.BinaryMessage
 			if errors.Is(err, websocket.ErrCloseSent) && data && !msg.retried {
 				// The peer cannot have the whole message, so sending it again
-				// does not duplicate it. Only once: the message itself may be
-				// why the peer closed, for example because it is too big, and
-				// it must not hold up the ones behind it for ever. Control
-				// frames were meant for this connection only.
-				msg.retried = true
+				// does not duplicate it. Only once, unless the peer just went
+				// away: the message itself may be why it closed, for example
+				// because it is too big, and it must not hold up the ones
+				// behind it for ever. Control frames were meant for this
+				// connection only.
+				msg.retried = !s.leaving.Load()
 				r.unsent = &msg
 			}
 			r.writeFailed(s, err)

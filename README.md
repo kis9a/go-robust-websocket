@@ -184,7 +184,7 @@ client.Send(websocket.BinaryMessage, data)
 
 Messages sent while disconnected stay in the queue and are sent, in order, after the next connection; `Close()` discards what is still queued.
 
-Messages sent before a loss is noticed can be lost. When the server closes the connection, that is what was sent until the client saw the close: a few messages normally, dozens or more in a fast burst. When it vanishes silently it is everything sent until `PongWait` runs out (60 seconds by default). A message that the server refuses by closing the connection, for example because it is too big, is tried on one more connection and then dropped.
+Messages sent before a loss is noticed can be lost. When the server closes the connection, that is what was sent until the client saw the close: a few messages normally, hundreds or more in a fast burst. When it vanishes silently it is everything sent until `PongWait` runs out (60 seconds by default). A message that the server refuses by closing the connection, for example because it is too big, is tried on one more connection and then dropped.
 
 The queue is sent before anything you send from `OnReconnected`. If your server wants a login or a subscription first, do not call `Send` for other messages until that is done.
 
@@ -238,7 +238,7 @@ config := ws.Config{
 **Defaults** (via `DefaultConfig()`):
 - HandshakeTimeout: 10 seconds
 - ReadBufferSize: 1024 bytes
-- WriteBufferSize: 1024 bytes
+- WriteBufferSize: 1024 bytes. A ping cannot go out while a frame of this size is being written, so do not raise it to megabytes on a slow line
 
 ### Router Configuration
 

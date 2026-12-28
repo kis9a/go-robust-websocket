@@ -103,3 +103,47 @@ func TestRefusedMessageDoesNotBlockTheQueue(t *testing.T) {
 	for receive(t, got, "the messages behind the refused one") != "5" {
 	}
 }
+
+// A server that restarts says so in the close frame. However often it does, the
+// message that was being written stays.
+func TestRestartsDoNotLoseTheUnsentMessage(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		code        int
+		messageType int
+		want        bool // still kept after a second close
+	}{
+		{"restart", websocket.CloseServiceRestart, websocket.TextMessage, true},
+		{"going away", websocket.CloseGoingAway, websocket.BinaryMessage, true},
+		{"too big", websocket.CloseMessageTooBig, websocket.TextMessage, false},
+		{"ping", websocket.CloseServiceRestart, websocket.PingMessage, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cs := newConnServer(t)
+			r := NewRouter(RouterConfig{SendQueueSize: 1})
+			defer r.Close()
+			r.unsent = &sendMessage{messageType: tt.messageType, data: []byte("m")}
+			for range 2 {
+				conn, _, err := websocket.DefaultDialer.Dial(cs.url, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				peer := cs.accept(t)
+				if err := peer.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(tt.code, ""), time.Now().Add(testTimeout)); err != nil {
+					t.Fatal(err)
+				}
+				// The read loop answers the close; only then does the write loop run.
+				s := newSession(conn)
+				r.readLoop(s)
+				s.done = make(chan struct{})
+				if r.unsent != nil {
+					r.writeLoop(s)
+				}
+			}
+			if got := r.unsent != nil; got != tt.want {
+				t.Errorf("kept = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
